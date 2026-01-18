@@ -1,14 +1,31 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from queue import Empty, Queue
-from operator import itemgetter
+import mmap
 import platform
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from operator import itemgetter
+from queue import Empty, Queue
 from threading import Event, RLock, Thread
+from typing import Iterable, Literal, Mapping
 
+from rich.segment import Segment
+from rich.style import Style
+from rich.text import Text
+from textual import events, on, scrollbar, work
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.cache import LRUCache
+from textual.geometry import Region, Size, clamp
 from textual.message import Message
+from textual.reactive import reactive
+from textual.scroll_view import ScrollView
+from textual.strip import Strip
 from textual.suggester import Suggester
-from toolong.scan_progress_bar import ScanProgressBar
+from textual.worker import Worker, get_current_worker
+
 from toolong.find_dialog import FindDialog
 from toolong.log_file import LogFile
 from toolong.messages import (
@@ -21,28 +38,8 @@ from toolong.messages import (
     ScanProgress,
     TailFile,
 )
+from toolong.scan_progress_bar import ScanProgressBar
 from toolong.watcher import WatcherBase
-
-
-from rich.segment import Segment
-from rich.style import Style
-from rich.text import Text
-from textual import events, on, scrollbar, work
-from textual.app import ComposeResult
-from textual.binding import Binding
-from textual.cache import LRUCache
-from textual.geometry import Region, Size, clamp
-from textual.reactive import reactive
-from textual.scroll_view import ScrollView
-from textual.strip import Strip
-from textual.worker import Worker, get_current_worker
-
-
-import mmap
-import re
-import time
-from datetime import datetime, timedelta
-from typing import Iterable, Literal, Mapping
 
 SPLIT_REGEX = r"[\s/\[\]\(\)\"\/]"
 
@@ -151,7 +148,7 @@ class LogLines(ScrollView, inherit_bindings=False):
     LogLines {
         scrollbar-gutter: stable;
         overflow: scroll;
-        border: heavy transparent;        
+        border: heavy transparent;
         .loglines--filter-highlight {
             background: $secondary;
             color: auto;
@@ -164,19 +161,19 @@ class LogLines(ScrollView, inherit_bindings=False):
         }
 
         border-subtitle-color: $success;
-        border-subtitle-align: center;        
+        border-subtitle-align: center;
         align: center middle;
 
         &.-scanning {
             tint: $background 30%;
         }
         .loglines--line-numbers {
-            color: $warning 70%;            
+            color: $warning 70%;
         }
         .loglines--line-numbers-active {
-            color: $warning;            
+            color: $warning;
             text-style: bold;
-        }               
+        }
     }
     """
     COMPONENT_CLASSES = {
@@ -190,6 +187,10 @@ class LogLines(ScrollView, inherit_bindings=False):
     find = reactive("")
     case_sensitive = reactive(False)
     regex = reactive(False)
+    # Separate filter properties
+    filter_text = reactive("")
+    filter_regex = reactive(False)
+    filter_case_sensitive = reactive(False)
     show_gutter = reactive(False)
     pointer_line: reactive[int | None] = reactive(None, repaint=False)
     is_scrolling: reactive[int] = reactive(int)
@@ -203,9 +204,9 @@ class LogLines(ScrollView, inherit_bindings=False):
         self.watcher = watcher
         self.file_paths = file_paths
         self.log_files = [LogFile(path) for path in file_paths]
-        self._render_line_cache: LRUCache[
-            tuple[LogFile, int, int, bool, str], Strip
-        ] = LRUCache(maxsize=1000)
+        self._render_line_cache: LRUCache[tuple[LogFile, int, int, bool, str], Strip] = LRUCache(
+            maxsize=1000
+        )
         self._max_width = 0
         self._search_index: LRUCache[str, str] = LRUCache(maxsize=10000)
         self._suggester = SearchSuggester(self._search_index)
@@ -223,6 +224,7 @@ class LogLines(ScrollView, inherit_bindings=False):
         self._line_reader = LineReader(self)
         self._merge_lines: list[tuple[float, int, LogFile]] | None = None
         self._lock = RLock()
+        self._filtered_indices: list[int] | None = None
 
     @property
     def log_file(self) -> LogFile:
@@ -231,9 +233,88 @@ class LogLines(ScrollView, inherit_bindings=False):
     @property
     def line_count(self) -> int:
         with self._lock:
+            if self._filtered_indices is not None:
+                return len(self._filtered_indices)
             if self._merge_lines is not None:
                 return len(self._merge_lines)
             return self._line_count
+
+    @property
+    def _raw_line_count(self) -> int:
+        """Get the unfiltered line count."""
+        with self._lock:
+            if self._merge_lines is not None:
+                return len(self._merge_lines)
+            return self._line_count
+
+    def _display_to_actual_index(self, display_index: int) -> int:
+        """Map a display index to an actual line index."""
+        if self._filtered_indices is not None:
+            if 0 <= display_index < len(self._filtered_indices):
+                return self._filtered_indices[display_index]
+            return display_index
+        return display_index
+
+    def _check_filter_match(self, line: str) -> bool:
+        """Check if a line matches the current filter."""
+        if not line:
+            return True
+        if self.filter_regex:
+            try:
+                return (
+                    re.search(
+                        self.filter_text,
+                        line,
+                        flags=0 if self.filter_case_sensitive else re.IGNORECASE,
+                    )
+                    is not None
+                )
+            except Exception:
+                return True
+        else:
+            if self.filter_case_sensitive:
+                return self.filter_text in line
+            else:
+                return self.filter_text.lower() in line.lower()
+
+    def _rebuild_filtered_indices(self) -> None:
+        """Rebuild the filtered indices based on current filter."""
+        if not self.filter_text:
+            self._filtered_indices = None
+            self._render_line_cache.clear()
+            self.refresh()
+            return
+
+        filtered: list[int] = []
+        raw_count = self._raw_line_count
+
+        with self._lock:
+            for line_no in range(raw_count):
+                log_file, start, end = self._index_to_span_raw(line_no)
+                line = log_file.get_raw(start, end).decode("utf-8", errors="replace")
+                if self._check_filter_match(line):
+                    filtered.append(line_no)
+
+            self._filtered_indices = filtered
+
+        self._render_line_cache.clear()
+        self.scroll_home()
+        self.pointer_line = None
+        self.refresh()
+
+    def watch_filter_text(self, filter_text: str) -> None:
+        """Called when filter_text changes."""
+        self._rebuild_filtered_indices()
+
+    def watch_filter_regex(self, filter_regex: bool) -> None:
+        """Called when filter_regex changes."""
+        if self.filter_text:
+            self._rebuild_filtered_indices()
+
+    def watch_filter_case_sensitive(self, filter_case_sensitive: bool) -> None:
+        """Called when filter_case_sensitive changes."""
+        if self.filter_text:
+            self._rebuild_filtered_indices()
 
     @property
     def gutter_width(self) -> int:
@@ -305,15 +386,11 @@ class LogLines(ScrollView, inherit_bindings=False):
                 self.loading = False
                 return
         except FileNotFoundError:
-            self.notify(
-                f"File {self.log_file.path.name!r} not found.", severity="error"
-            )
+            self.notify(f"File {self.log_file.path.name!r} not found.", severity="error")
             self.loading = False
             return
         except Exception as error:
-            self.notify(
-                f"Failed to open {self.log_file.path.name!r}; {error}", severity="error"
-            )
+            self.notify(f"Failed to open {self.log_file.path.name!r}; {error}", severity="error")
             self.loading = False
             return
 
@@ -347,9 +424,7 @@ class LogLines(ScrollView, inherit_bindings=False):
             try:
                 log_file.open(worker.cancelled_event)
             except Exception as error:
-                self.notify(
-                    f"Failed to open {log_file.name!r}; {error}", severity="error"
-                )
+                self.notify(f"Failed to open {log_file.name!r}; {error}", severity="error")
             else:
                 self._line_breaks[log_file] = []
 
@@ -380,18 +455,14 @@ class LogLines(ScrollView, inherit_bindings=False):
                     )
                 )
                 if worker.is_cancelled:
-                    self.post_message(
-                        ScanComplete(total_size, position + break_position)
-                    )
+                    self.post_message(ScanComplete(total_size, position + break_position))
                     return
 
             # Header may be missing timestamp, so we will attempt to back fill timestamps
             seconds = 0.0
             for offset, (seconds, line_no, log_file) in enumerate(meta):
                 if seconds:
-                    for index, (_seconds, line_no, log_file) in zip(
-                        range(offset), meta
-                    ):
+                    for index, (_seconds, line_no, log_file) in zip(range(offset), meta):
                         meta[index] = (seconds, line_no, log_file)
                     break
                 if offset > 10:
@@ -460,7 +531,8 @@ class LogLines(ScrollView, inherit_bindings=False):
             return log_file, index
         return self.log_files[0], index
 
-    def index_to_span(self, index: int) -> tuple[LogFile, int, int]:
+    def _index_to_span_raw(self, index: int) -> tuple[LogFile, int, int]:
+        """Convert a raw (unfiltered) line index to a span. Used internally."""
         log_file, index = self.get_log_file_from_index(index)
         line_breaks = self._line_breaks.setdefault(log_file, [])
         scan_start = 0 if self._merge_lines else self._scan_start
@@ -470,12 +542,13 @@ class LogLines(ScrollView, inherit_bindings=False):
         if index == 0:
             return (log_file, scan_start, line_breaks[0])
         start = line_breaks[index - 1]
-        end = (
-            line_breaks[index]
-            if index < len(line_breaks)
-            else max(0, self._scanned_size - 1)
-        )
+        end = line_breaks[index] if index < len(line_breaks) else max(0, self._scanned_size - 1)
         return (log_file, start, end)
+
+    def index_to_span(self, index: int) -> tuple[LogFile, int, int]:
+        """Convert a display index to a span, handling filtering."""
+        actual_index = self._display_to_actual_index(index)
+        return self._index_to_span_raw(actual_index)
 
     def get_line_from_index_blocking(self, index: int) -> str | None:
         with self._lock:
@@ -490,9 +563,7 @@ class LogLines(ScrollView, inherit_bindings=False):
     def _get_line(self, log_file: LogFile, start: int, end: int) -> str:
         return log_file.get_line(start, end)
 
-    def get_line(
-        self, log_file: LogFile, index: int, start: int, end: int
-    ) -> str | None:
+    def get_line(self, log_file: LogFile, index: int, start: int, end: int) -> str | None:
         cache_key = (log_file, start, end)
         with self._lock:
             try:
@@ -502,9 +573,7 @@ class LogLines(ScrollView, inherit_bindings=False):
                 return None
             return line
 
-    def get_line_blocking(
-        self, log_file: LogFile, index: int, start: int, end: int
-    ) -> str:
+    def get_line_blocking(self, log_file: LogFile, index: int, start: int, end: int) -> str:
         with self._lock:
             cache_key = (log_file, start, end)
             try:
@@ -585,7 +654,7 @@ class LogLines(ScrollView, inherit_bindings=False):
                 self._line_reader.request_line(log_file, index, *span)
         if self.show_line_numbers:
             max_line_no = self.scroll_offset.y + page_height
-            self._gutter_width = len(f"{max_line_no+1} ")
+            self._gutter_width = len(f"{max_line_no + 1} ")
         else:
             self._gutter_width = 0
         if self.pointer_line is not None:
@@ -613,9 +682,7 @@ class LogLines(ScrollView, inherit_bindings=False):
             text.stylize_before(style)
 
             if is_pointer:
-                pointer_style = self.get_component_rich_style(
-                    "loglines--pointer-highlight"
-                )
+                pointer_style = self.get_component_rich_style("loglines--pointer-highlight")
                 text.stylize(Style(bgcolor=pointer_style.bgcolor, bold=True))
 
             search_index = self._search_index
@@ -655,7 +722,7 @@ class LogLines(ScrollView, inherit_bindings=False):
                 icon = self.icons.get(index, " ")
 
             if self.show_line_numbers:
-                segments = [Segment(f"{index+1} ", line_number_style), Segment(icon)]
+                segments = [Segment(f"{index + 1} ", line_number_style), Segment(icon)]
             else:
                 segments = [Segment(icon)]
             icon_strip = Strip(segments)
@@ -736,18 +803,14 @@ class LogLines(ScrollView, inherit_bindings=False):
             with self._lock:
                 for line_no in line_range:
                     log_file, start, end = index_to_span(line_no)
-                    line = log_file.get_raw(start, end).decode(
-                        "utf-8", errors="replace"
-                    )
+                    line = log_file.get_raw(start, end).decode("utf-8", errors="replace")
                     if check_match(line):
                         self.pointer_line = line_no
                         self.scroll_pointer_to_center()
                         return
             self.app.bell()
         else:
-            self.pointer_line = next(
-                iter(line_range), self.pointer_line or self.scroll_offset.y
-            )
+            self.pointer_line = next(iter(line_range), self.pointer_line or self.scroll_offset.y)
         if first:
             self.refresh()
         else:
@@ -782,9 +845,7 @@ class LogLines(ScrollView, inherit_bindings=False):
     def watch_regex(self) -> None:
         self.clear_caches()
 
-    def watch_pointer_line(
-        self, old_pointer_line: int | None, pointer_line: int | None
-    ) -> None:
+    def watch_pointer_line(self, old_pointer_line: int | None, pointer_line: int | None) -> None:
         if old_pointer_line is not None:
             self.refresh_line(old_pointer_line)
         if pointer_line is not None:
@@ -824,9 +885,7 @@ class LogLines(ScrollView, inherit_bindings=False):
         if self.pointer_line is None:
             super().action_page_down()
         else:
-            self.pointer_line = (
-                self.pointer_line + self.scrollable_content_region.height
-            )
+            self.pointer_line = self.pointer_line + self.scrollable_content_region.height
             self.scroll_pointer_to_center()
         self.post_message(TailFile(False))
 
@@ -834,9 +893,7 @@ class LogLines(ScrollView, inherit_bindings=False):
         if self.pointer_line is None:
             super().action_page_up()
         else:
-            self.pointer_line = (
-                self.pointer_line - self.scrollable_content_region.height
-            )
+            self.pointer_line = self.pointer_line - self.scrollable_content_region.height
             self.scroll_pointer_to_center()
         self.post_message(TailFile(False))
 
@@ -858,9 +915,7 @@ class LogLines(ScrollView, inherit_bindings=False):
     def action_dismiss(self):
         if self.initial_scan_worker is not None and self.initial_scan_worker.is_running:
             self.initial_scan_worker.cancel()
-            self.notify(
-                "Stopped scanning. Some lines may not be available.", severity="warning"
-            )
+            self.notify("Stopped scanning. Some lines may not be available.", severity="warning")
         else:
             self.post_message(DismissOverlay())
 
@@ -934,9 +989,7 @@ class LogLines(ScrollView, inherit_bindings=False):
             line_breaks.sort()
 
         pointer_distance_from_end = (
-            None
-            if self.pointer_line is None
-            else self.virtual_size.height - self.pointer_line
+            None if self.pointer_line is None else self.virtual_size.height - self.pointer_line
         )
         self.loading = False
 

@@ -1,14 +1,14 @@
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.message import Message
 from textual.suggester import Suggester
-from textual.validation import Validator, ValidationResult
+from textual.validation import ValidationResult, Validator
 from textual.widget import Widget
-from textual.widgets import Input, Checkbox
+from textual.widgets import Checkbox, Input
 
 
 class Regex(Validator):
@@ -26,8 +26,8 @@ class FindDialog(Widget, can_focus_children=True):
     DEFAULT_CSS = """
     FindDialog {
         layout: horizontal;
-        dock: top; 
-        padding-top: 1;                       
+        dock: top;
+        padding-top: 1;
         width: 1fr;
         height: auto;
         max-height: 70%;
@@ -55,7 +55,7 @@ class FindDialog(Widget, can_focus_children=True):
                 display: none;
             }
         }
-    }    
+    }
     """
     BINDINGS = [
         Binding("escape", "dismiss_find", "Dismiss", key_display="esc", show=False),
@@ -117,13 +117,9 @@ class FindDialog(Widget, can_focus_children=True):
     @on(Checkbox.Changed, "#regex")
     def on_checkbox_changed_regex(self, event: Checkbox.Changed):
         if event.value:
-            self.query_one("#find-regex", Input).value = self.query_one(
-                "#find-text", Input
-            ).value
+            self.query_one("#find-regex", Input).value = self.query_one("#find-text", Input).value
         else:
-            self.query_one("#find-text", Input).value = self.query_one(
-                "#find-regex", Input
-            ).value
+            self.query_one("#find-text", Input).value = self.query_one("#find-regex", Input).value
         self.set_class(event.value, "-find-regex")
 
     @on(Input.Changed)
@@ -156,3 +152,136 @@ class FindDialog(Widget, can_focus_children=True):
 
     def action_pointer_up(self) -> None:
         self.post_message(self.MovePointer(direction=-1))
+
+
+class FilterDialog(Widget, can_focus_children=True):
+    """Dialog for filtering log lines - hides non-matching lines."""
+
+    DEFAULT_CSS = """
+    FilterDialog {
+        layout: horizontal;
+        dock: top;
+        padding-top: 1;
+        width: 1fr;
+        height: auto;
+        max-height: 70%;
+        display: none;
+        & #filter {
+            width: 1fr;
+        }
+        &.visible {
+            display: block;
+        }
+        Input {
+            width: 1fr;
+        }
+        Input#filter-regex {
+            display: none;
+        }
+        Input#filter-text {
+            display: block;
+        }
+        &.-filter-regex {
+            Input#filter-regex {
+                display: block;
+            }
+            Input#filter-text {
+                display: none;
+            }
+        }
+    }
+    """
+    BINDINGS = [
+        Binding("escape", "dismiss_filter", "Dismiss", key_display="esc", show=False),
+    ]
+    DEFAULT_CLASSES = "float"
+    BORDER_TITLE = "Filter"
+
+    @dataclass
+    class Update(Message):
+        filter_text: str
+        regex: bool
+        case_sensitive: bool
+
+    class Dismiss(Message):
+        pass
+
+    class Clear(Message):
+        """Message to clear the filter."""
+
+        pass
+
+    def __init__(self, suggester: Suggester) -> None:
+        self.suggester = suggester
+        super().__init__()
+
+    def compose(self) -> ComposeResult:
+        yield Input(
+            placeholder="Filter regex pattern",
+            id="filter-regex",
+            suggester=self.suggester,
+            validators=[Regex()],
+        )
+        yield Input(
+            placeholder="Filter text",
+            id="filter-text",
+            suggester=self.suggester,
+        )
+        yield Checkbox("Case sensitive", id="filter-case-sensitive")
+        yield Checkbox("Regex", id="filter-regex-checkbox")
+
+    def focus_input(self) -> None:
+        if self.has_class("-filter-regex"):
+            self.query_one("#filter-regex").focus()
+        else:
+            self.query_one("#filter-text").focus()
+
+    def get_value(self) -> str:
+        if self.has_class("-filter-regex"):
+            return self.query_one("#filter-regex", Input).value
+        else:
+            return self.query_one("#filter-text", Input).value
+
+    def clear_filter(self) -> None:
+        """Clear the filter input."""
+        self.query_one("#filter-regex", Input).value = ""
+        self.query_one("#filter-text", Input).value = ""
+        self.post_update()
+
+    @on(Checkbox.Changed, "#filter-regex-checkbox")
+    def on_checkbox_changed_regex(self, event: Checkbox.Changed):
+        if event.value:
+            self.query_one("#filter-regex", Input).value = self.query_one(
+                "#filter-text", Input
+            ).value
+        else:
+            self.query_one("#filter-text", Input).value = self.query_one(
+                "#filter-regex", Input
+            ).value
+        self.set_class(event.value, "-filter-regex")
+
+    @on(Input.Changed)
+    @on(Checkbox.Changed)
+    def input_change(self, event: Input.Changed) -> None:
+        event.stop()
+        self.post_update()
+
+    @on(Input.Submitted)
+    def input_submitted(self, event: Input.Changed) -> None:
+        event.stop()
+        # Dismiss filter dialog on Enter, filter is already applied
+        self.post_message(self.Dismiss())
+
+    def post_update(self) -> None:
+        update = FilterDialog.Update(
+            filter_text=self.get_value(),
+            regex=self.query_one("#filter-regex-checkbox", Checkbox).value,
+            case_sensitive=self.query_one("#filter-case-sensitive", Checkbox).value,
+        )
+        self.post_message(update)
+
+    def allow_focus_children(self) -> bool:
+        return self.has_class("visible")
+
+    def action_dismiss_filter(self) -> None:
+        self.post_message(FilterDialog.Dismiss())

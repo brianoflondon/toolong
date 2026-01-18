@@ -5,10 +5,10 @@ description = "A terminal log file viewer / tailer / analyzer"
 authors = [{ name = "Will McGugan", email = "will@textualize.io" }]
 license = "MIT"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 dependencies = [
     "click>=8.1.7",
-    "textual>=0.58.0",
+    "textual>=1.0.0",
     "typing-extensions>=4.9.0",
 ]
 

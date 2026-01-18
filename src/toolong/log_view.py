@@ -3,19 +3,18 @@ from __future__ import annotations
 from asyncio import Lock
 from datetime import datetime
 
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.dom import NoScreen
-from textual import events
 from textual.reactive import reactive
 from textual.widget import Widget
 from textual.widgets import Label
 
-
-from toolong.scan_progress_bar import ScanProgressBar
-
+from toolong.find_dialog import FilterDialog, FindDialog
+from toolong.line_panel import LinePanel
+from toolong.log_lines import LogLines
 from toolong.messages import (
     DismissOverlay,
     Goto,
@@ -25,11 +24,8 @@ from toolong.messages import (
     ScanProgress,
     TailFile,
 )
-from toolong.find_dialog import FindDialog
-from toolong.line_panel import LinePanel
+from toolong.scan_progress_bar import ScanProgressBar
 from toolong.watcher import WatcherBase
-from toolong.log_lines import LogLines
-
 
 SPLIT_REGEX = r"[\s/\[\]]"
 
@@ -42,10 +38,10 @@ class InfoOverlay(Widget):
     DEFAULT_CSS = """
     InfoOverlay {
         display: none;
-        dock: bottom;        
+        dock: bottom;
         layer: overlay;
         width: 1fr;
-        visibility: hidden;        
+        visibility: hidden;
         offset-y: -1;
         text-style: bold;
     }
@@ -54,7 +50,7 @@ class InfoOverlay(Widget):
         width: 1fr;
         align: center bottom;
     }
-    
+
     InfoOverlay Label {
         visibility: visible;
         width: auto;
@@ -101,29 +97,29 @@ class FooterKey(Label):
         &:light {
             color: $primary;
         }
-        padding: 0 1 0 0;        
+        padding: 0 1 0 0;
         &:hover {
-            text-style: bold underline;                        
+            text-style: bold underline;
         }
     }
     """
     DEFAULT_CLASSES = "key"
 
-    def __init__(self, key: str, key_display: str, description: str) -> None:
+    def __init__(self, key: str, key_display: str, description: str, action: str) -> None:
         self.key = key
         self.key_display = key_display
         self.description = description
+        self.action = action
         super().__init__()
 
     def render(self) -> str:
         return f"[reverse]{self.key_display}[/reverse] {self.description}"
 
     async def on_click(self) -> None:
-        await self.app.check_bindings(self.key)
+        await self.app.run_action(self.action)
 
 
 class MetaLabel(Label):
-
     DEFAULT_CSS = """
     MetaLabel {
         margin-left: 1;
@@ -148,9 +144,9 @@ class LogFooter(Widget):
         dock: bottom;
         Horizontal {
             width: 1fr;
-            height: 1;            
+            height: 1;
         }
-        
+
         .key {
             color: $warning;
         }
@@ -161,7 +157,7 @@ class LogFooter(Widget):
             color: $success;
             padding: 0 1 0 0;
         }
-        
+
         .tail {
             padding: 0 1;
             margin: 0 1;
@@ -202,9 +198,9 @@ class LogFooter(Widget):
                 key_container = self.query_one(".key-container")
                 await key_container.query("*").remove()
                 bindings = [
-                    binding
-                    for (_, binding) in self.app.namespace_bindings.values()
-                    if binding.show
+                    active_binding.binding
+                    for active_binding in self.app.active_bindings.values()
+                    if active_binding.binding.show
                 ]
 
                 await key_container.mount_all(
@@ -213,6 +209,7 @@ class LogFooter(Widget):
                             binding.key,
                             binding.key_display or binding.key,
                             binding.description,
+                            binding.action,
                         )
                         for binding in bindings
                         if binding.action != "toggle_tail"
@@ -264,11 +261,11 @@ class LogView(Horizontal):
             }
         }
         LogLines {
-            width: 1fr;            
-        }     
+            width: 1fr;
+        }
         LinePanel {
             width: 50%;
-            display: none;            
+            display: none;
         }
     }
     """
@@ -278,18 +275,18 @@ class LogView(Horizontal):
         Binding("ctrl+l", "toggle('show_line_numbers')", "Line nos.", key_display="^l"),
         Binding("ctrl+f", "show_find_dialog", "Find", key_display="^f"),
         Binding("slash", "show_find_dialog", "Find", key_display="^f", show=False),
+        Binding("backslash", "show_filter_dialog", "Filter", key_display="\\"),
         Binding("ctrl+g", "goto", "Go to", key_display="^g"),
     ]
 
     show_find: reactive[bool] = reactive(False)
+    show_filter: reactive[bool] = reactive(False)
     show_panel: reactive[bool] = reactive(False)
     show_line_numbers: reactive[bool] = reactive(False)
     tail: reactive[bool] = reactive(False)
     can_tail: reactive[bool] = reactive(True)
 
-    def __init__(
-        self, file_paths: list[str], watcher: WatcherBase, can_tail: bool = True
-    ) -> None:
+    def __init__(self, file_paths: list[str], watcher: WatcherBase, can_tail: bool = True) -> None:
         self.file_paths = file_paths
         self.watcher = watcher
         super().__init__()
@@ -306,22 +303,40 @@ class LogView(Horizontal):
         )
         yield LinePanel()
         yield FindDialog(log_lines._suggester)
+        yield FilterDialog(log_lines._suggester)
         yield InfoOverlay().data_bind(LogView.tail)
         yield LogFooter().data_bind(LogView.tail, LogView.can_tail)
 
     @on(FindDialog.Update)
-    def filter_dialog_update(self, event: FindDialog.Update) -> None:
+    def find_dialog_update(self, event: FindDialog.Update) -> None:
         log_lines = self.query_one(LogLines)
         log_lines.find = event.find
         log_lines.regex = event.regex
         log_lines.case_sensitive = event.case_sensitive
 
+    @on(FilterDialog.Update)
+    def filter_dialog_update(self, event: FilterDialog.Update) -> None:
+        log_lines = self.query_one(LogLines)
+        log_lines.filter_text = event.filter_text
+        log_lines.filter_regex = event.regex
+        log_lines.filter_case_sensitive = event.case_sensitive
+
     async def watch_show_find(self, show_find: bool) -> None:
         if not self.is_mounted:
             return
-        filter_dialog = self.query_one(FindDialog)
-        filter_dialog.set_class(show_find, "visible")
+        find_dialog = self.query_one(FindDialog)
+        find_dialog.set_class(show_find, "visible")
         if show_find:
+            find_dialog.focus_input()
+        else:
+            self.query_one(LogLines).focus()
+
+    async def watch_show_filter(self, show_filter: bool) -> None:
+        if not self.is_mounted:
+            return
+        filter_dialog = self.query_one(FilterDialog)
+        filter_dialog.set_class(show_filter, "visible")
+        if show_filter:
             filter_dialog.focus_input()
         else:
             self.query_one(LogLines).focus()
@@ -331,9 +346,14 @@ class LogView(Horizontal):
         await self.update_panel()
 
     @on(FindDialog.Dismiss)
-    def dismiss_filter_dialog(self, event: FindDialog.Dismiss) -> None:
+    def dismiss_find_dialog(self, event: FindDialog.Dismiss) -> None:
         event.stop()
         self.show_find = False
+
+    @on(FilterDialog.Dismiss)
+    def dismiss_filter_dialog(self, event: FilterDialog.Dismiss) -> None:
+        event.stop()
+        self.show_filter = False
 
     @on(FindDialog.MovePointer)
     def move_pointer(self, event: FindDialog.MovePointer) -> None:
@@ -349,6 +369,8 @@ class LogView(Horizontal):
     def dismiss_overlay(self) -> None:
         if self.show_find:
             self.show_find = False
+        elif self.show_filter:
+            self.show_filter = False
         elif self.show_panel:
             self.show_panel = False
         else:
@@ -381,9 +403,7 @@ class LogView(Horizontal):
 
         log_lines = self.query_one(LogLines)
         pointer_line = (
-            log_lines.scroll_offset.y
-            if event.pointer_line is None
-            else event.pointer_line
+            log_lines.scroll_offset.y if event.pointer_line is None else event.pointer_line
         )
         log_file, _, _ = log_lines.index_to_span(pointer_line)
         log_footer = self.query_one(LogFooter)
@@ -433,11 +453,17 @@ class LogView(Horizontal):
 
     def action_show_find_dialog(self) -> None:
         find_dialog = self.query_one(FindDialog)
-        if not self.show_find or not any(
-            input.has_focus for input in find_dialog.query("Input")
-        ):
+        if not self.show_find or not any(input.has_focus for input in find_dialog.query("Input")):
             self.show_find = True
             find_dialog.focus_input()
+
+    def action_show_filter_dialog(self) -> None:
+        filter_dialog = self.query_one(FilterDialog)
+        if not self.show_filter or not any(
+            input.has_focus for input in filter_dialog.query("Input")
+        ):
+            self.show_filter = True
+            filter_dialog.focus_input()
 
     @on(Goto)
     def on_goto(self) -> None:

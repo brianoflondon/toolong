@@ -1,28 +1,31 @@
-[tool.poetry]
+[project]
 name = "toolong"
 version = "1.5.0"
 description = "A terminal log file viewer / tailer / analyzer"
-authors = ["Will McGugan <will@textualize.io>"]
+authors = [{ name = "Will McGugan", email = "will@textualize.io" }]
 license = "MIT"
 readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "click>=8.1.7",
+    "textual>=0.58.0",
+    "typing-extensions>=4.9.0",
+]
 
-homepage = "https://github.com/textualize/toolong"
-repository = "https://github.com/textualize/toolong"
-documentation = "https://github.com/textualize/toolong"
+[project.urls]
+Homepage = "https://github.com/textualize/toolong"
+Repository = "https://github.com/textualize/toolong"
+Documentation = "https://github.com/textualize/toolong"
 
-[tool.poetry.dependencies]
-python = "^3.8"
-click = "^8.1.7"
-textual = "^0.58.0"
-typing-extensions = "^4.9.0"
-
-[tool.poetry.group.dev.dependencies]
-textual-dev = "^1.4.0"
-
-[tool.poetry.scripts]
+[project.scripts]
 tl = "toolong.cli:run"
 
-[build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+[dependency-groups]
+dev = ["textual-dev>=1.4.0"]
 
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/toolong"]

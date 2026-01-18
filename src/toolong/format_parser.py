@@ -1,17 +1,17 @@
 from __future__ import annotations
-from datetime import datetime
+
 import json
 import re
-from typing_extensions import TypeAlias
-
-from rich.highlighter import JSONHighlighter
-import rich.repr
-from rich.text import Text
-
-from toolong.highlighter import LogHighlighter
-from toolong import timestamps
+from datetime import datetime
 from typing import Optional
 
+import rich.repr
+from rich.highlighter import JSONHighlighter
+from rich.text import Text
+from typing_extensions import TypeAlias
+
+from toolong import timestamps
+from toolong.highlighter import LogHighlighter
 
 ParseResult: TypeAlias = "tuple[Optional[datetime], str, Text]"
 
